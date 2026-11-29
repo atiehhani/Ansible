@@ -1,5 +1,5 @@
 - name: Configure Nexus YUM repository on Rocky Linux
-  hosts: sina-test1
+  hosts: all
   gather_facts: no
   become: yes
   tasks:
