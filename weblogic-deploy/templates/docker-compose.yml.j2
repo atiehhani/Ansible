@@ -1,0 +1,38 @@
+---
+services:
+  weblogic14-java21:
+    image: {{ registry_url }}/{{ image_name }}:{{ image_tag }}
+    container_name: weblogic14-java21
+    environment:
+      DOMAIN_NAME: base_domain
+      ADMIN_NAME: AdminServer
+      ADMIN_PORT: 7001
+      ADMIN_PASSWORD: "secret-08709f19"
+      USER_MEM_ARGS:
+        -Xms4g -Xmx20g -XX:MaxMetaspaceSize=512m
+        -Dcom.sun.management.jmxremote
+        -Dcom.sun.management.jmxremote.port=9999
+        -Dcom.sun.management.jmxremote.rmi.port=9999
+        -Dcom.sun.management.jmxremote.ssl=false
+        -Dcom.sun.management.jmxremote.authenticate=false
+        -Dcom.sun.management.jmxremote.local.only=false
+        -Djava.rmi.server.hostname={{ host_ip }}
+        -Duser.timezone=Asia/Tehran
+
+      JAVA_TOOL_OPTIONS: >-
+        -Djava.security.egd=file:/dev/./urandom
+        -Dweblogic.security.remoteAnonymousRMIT3Enabled=true
+        -Dweblogic.security.SSL.ignoreHostnameVerification=true
+      JAVA_OPTIONS: >-
+        --add-opens=java.base/java.lang=ALL-UNNAMED
+        --add-opens=java.base/java.io=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED
+    ports:
+      - "7001:7001"
+      - "9002:9002"
+      - "9999:9999"
+    volumes:
+      - {{ logs_dir }}:/u01/oracle/user_projects/domains/base_domain/servers/AdminServer/logs
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    restart: unless-stopped
