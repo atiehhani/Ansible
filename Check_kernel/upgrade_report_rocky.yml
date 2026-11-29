@@ -1,0 +1,232 @@
+---
+- name: Rocky Linux Kernel Upgrade Playbook
+  hosts: all
+  become: yes
+  gather_facts: yes
+  ignore_unreachable: yes
+
+  vars:
+    threshold_rocky: "5.14.0-687.64.1"
+    report_dir: "/root/ansible/OtherPlayBooks/check_kernel"
+
+  tasks:
+    - name: Ensure this host is Rocky Linux
+      meta: end_host
+      when: ansible_distribution != 'Rocky'
+
+    # ---- 1. Running kernel ----
+
+    - name: Compare running kernel against threshold
+      set_fact:
+        needs_upgrade: "{{ ansible_kernel is version(threshold_rocky, '<') }}"
+      tags: [report]
+
+    # ---- 2. Staged kernel BEFORE upgrade (to detect already-staged) ----
+
+    - name: Get default kernel (from grubby)
+      command: grubby --default-kernel
+      register: grubby_out
+      changed_when: false
+      tags: [report]
+
+    - name: Extract staged kernel version
+      set_fact:
+        pending_kernel: "{{ grubby_out.stdout | regex_search('vmlinuz-([0-9][^\\s]*)', '\\1') | first }}"
+      tags: [report]
+
+    - name: Check whether staged kernel meets threshold
+      set_fact:
+        pending_ok: "{{ pending_kernel is version(threshold_rocky, '>=') }}"
+      tags: [report]
+
+    - name: Decide whether the upgrade is already staged
+      set_fact:
+        upgrade_already_staged: >-
+          {{
+            (needs_upgrade | bool)
+            and (pending_ok | bool)
+            and (pending_kernel != ansible_kernel)
+          }}
+      tags: [report]
+
+    - name: Show decision
+      debug:
+        msg: >-
+          Running: {{ ansible_kernel }} |
+          Staged: {{ pending_kernel }} |
+          needs_upgrade: {{ needs_upgrade }} |
+          pending_ok: {{ pending_ok }} |
+          upgrade_already_staged: {{ upgrade_already_staged }}
+
+    # ---- 3. Upgrade work ----
+
+    - name: Find all .repo files in /etc/yum.repos.d
+      find:
+        paths: /etc/yum.repos.d
+        patterns: "*.repo"
+        file_type: file
+      register: repo_files
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    - name: Create backup directory for repo files
+      file:
+        path: "/etc/yum.repos.d/backup-{{ ansible_date_time.date }}"
+        state: directory
+        mode: '0755'
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    - name: Move all .repo files to backup dir before upgrade (except nexus.repo)
+      command: "mv {{ item.path }} /etc/yum.repos.d/backup-{{ ansible_date_time.date }}/"
+      loop: "{{ repo_files.files | default([]) }}"
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+        - item.path | basename != 'nexus.repo'
+      changed_when: true
+
+    - name: Upgrade packages (excluding zabbix, filebeat, mysql, postgres, httpd, tomcat, mongo, redis)
+      dnf:
+        name: "*"
+        state: latest
+        exclude:
+          - "java-*"
+          - "zabbix*"
+          - "filebeat*"
+          - "mysql-*"
+          - "MySQL*"
+          - "perl-DBD-MySQL"
+          - "nginx*"
+          - "httpd*"
+          - "tomcat*"
+          - "mongodb*"
+          - "postgresql*" 
+          - "redis*"
+          - "rabbitmq-*"
+          - "erlang-*"
+          - "nodejs*"
+          - "npm*"
+          - "nodejs-packaging*"
+          - "yarn*"
+          - "cifs-*"
+      register: dnf_upgrade
+      retries: 3
+      delay: 5
+      until: dnf_upgrade is succeeded
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    - name: Find any .repo files left after upgrade
+      find:
+        paths: /etc/yum.repos.d
+        patterns: "*.repo"
+        file_type: file
+      register: repo_files_after
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    - name: Move any .repo files to backup dir after upgrade (except nexus.repo)
+      command: "mv {{ item.path }} /etc/yum.repos.d/backup-{{ ansible_date_time.date }}/"
+      loop: "{{ repo_files_after.files | default([]) }}"
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+        - item.path | basename != 'nexus.repo'
+      changed_when: true
+
+    # ---- 3b. Re-query staged kernel AFTER upgrade ----
+
+    - name: Re-check staged kernel after upgrade
+      command: grubby --default-kernel
+      register: grubby_after
+      changed_when: false
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    - name: Recompute staged kernel facts after upgrade
+      set_fact:
+        pending_kernel: "{{ grubby_after.stdout | regex_search('vmlinuz-([0-9][^\\s]*)', '\\1') | first }}"
+        pending_ok: "{{ (grubby_after.stdout | regex_search('vmlinuz-([0-9][^\\s]*)', '\\1') | first) is version(threshold_rocky, '>=') }}"
+      when:
+        - needs_upgrade | bool
+        - not (upgrade_already_staged | bool)
+
+    #------- Pre Reboot SnapShot---------#
+    - name: Collect pre-reboot snapshot 
+      include_tasks: pre_reboot.yml
+      when:
+        - needs_upgrade | bool
+        - pending_ok | bool
+      tags: [never, reboot]
+
+    # ---- 4. Reboot chain (now uses FRESH pending_ok) ----
+
+    - name: Reboot server
+      reboot:
+        reboot_timeout: 600
+      when:
+        - needs_upgrade | bool
+        - pending_ok | bool
+      tags: [never, reboot]
+
+    - name: Re-gather facts after reboot
+      setup:
+      when:
+        - needs_upgrade | bool
+        - pending_ok | bool
+      tags: [never, reboot]
+
+    - name: Re-check running kernel after reboot
+      set_fact:
+        needs_upgrade: "{{ ansible_kernel is version(threshold_rocky, '<') }}"
+      when:
+        - needs_upgrade | bool
+        - pending_ok | bool
+      tags: [never, reboot]
+
+    # ---- 5. Reporting ----
+
+    - name: Compute report status
+      set_fact:
+        report_status: >-
+          {{
+            'COMPLIANT (Safe)'
+            if not (needs_upgrade | bool)
+            else (
+              'REBOOT NEEDED FOR UPGRADE'
+              if (pending_ok | bool)
+              else 'UPDATE NEEDED (staged kernel below threshold)'
+            )
+          }}
+      tags: [report]
+
+    - name: Ensure report directory exists on localhost
+      delegate_to: localhost
+      become: yes
+      file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: '0755'
+      run_once: true
+      tags: [report]
+
+    - name: Append status to the report file on localhost
+      delegate_to: localhost
+      become: yes
+      lineinfile:
+        path: "{{ report_dir }}/kernel_report_{{ '%Y-%m-%d' | strftime }}.txt"
+        create: yes
+        line: >-
+          [{{ ansible_date_time.iso8601 }}] |
+          Groups: {{ group_names | join(',') }} |
+          Host: {{ inventory_hostname }} |
+          Distro: {{ ansible_distribution }} {{ ansible_distribution_version }} |
+          Current: {{ ansible_kernel }} |
+          Status: {{ report_status }}
+      tags: [report]      
