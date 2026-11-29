@@ -1,0 +1,19 @@
+---
+- name: Find servers listening on port 7001
+  hosts: all
+  gather_facts: no
+  
+  tasks:
+    - name: Check port 7001
+      shell: ss -tuln | grep ":7001" > /dev/null && echo "YES" || echo "NO"
+      register: port_check
+      ignore_errors: yes
+
+    - name: Create output file with server info
+      lineinfile:
+        path: "/root/ansible/OtherPlayBooks/port_7001_servers.txt"
+        line: "{{ inventory_hostname }} - Port 7001: {{ port_check.stdout }}"
+        create: yes
+        state: present
+      delegate_to: localhost
+      when: port_check.stdout == "YES"
