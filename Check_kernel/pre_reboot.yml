@@ -1,0 +1,54 @@
+---
+- name: Collect pre-reboot service snapshot on localhost
+  delegate_to: localhost
+  become: no
+  shell: |
+    set +e
+    DEST="{{ report_dir }}/servers_details/{{ inventory_hostname }}.txt"
+    mkdir -p "$(dirname "$DEST")"
+    OUT=$(mktemp)
+
+    {
+      echo "===== /etc/fstab ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} 'cat /etc/fstab' 2>/dev/null
+      echo
+      echo "===== /etc/hosts ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} 'cat /etc/hosts' 2>/dev/null
+      echo
+      echo "===== Java PIDs / CWD ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'for p in $(pgrep java); do echo "PID $p:"; pwdx $p; done' 2>/dev/null
+      echo
+      echo "===== systemctl: nginx postgresql mysqld mongod ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'for s in nginx postgresql postgresql-server mysqld mysql mongod mongodb; do echo "--- $s ---"; systemctl status "$s" --no-pager 2>&1 | head -5; done' 2>/dev/null
+      echo
+      echo "===== systemctl: iptables firewalld ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'for s in iptables firewalld; do echo "--- $s ---"; systemctl status "$s" --no-pager 2>&1 | head -5; done' 2>/dev/null
+      echo
+      echo "===== systemctl: vsftpd ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'systemctl status vsftpd --no-pager 2>&1 | head -5' 2>/dev/null
+      echo
+      echo "===== systemctl: nfs ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'for s in nfs-server nfs; do echo "--- $s ---"; systemctl status "$s" --no-pager 2>&1 | head -5; done' 2>/dev/null
+      echo
+      echo "===== systemctl: rabbitmq-server ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'systemctl status rabbitmq-server --no-pager 2>&1 | head -5' 2>/dev/null
+      echo
+      echo "===== docker ps ====="
+      ssh -p {{ ansible_port | default(22) }} {{ ansible_ssh_user }}@{{ inventory_hostname }} \
+        'docker ps 2>/dev/null || echo "docker not installed or not running"' 2>/dev/null
+    } > "$OUT" 2>&1
+
+    if [ -s "$OUT" ]; then
+      mv "$OUT" "$DEST"
+    else
+      rm -f "$OUT"
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: false
