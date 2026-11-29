@@ -1,0 +1,149 @@
+#- name: stop old weblogic
+#  shell: /etc/init.d/weblogic_service.sh stop
+#################################################
+#
+- name: Configure and deploy WebLogic 14.1.2 
+  hosts: all
+  become: false
+  vars:
+    compose_dir: /var/lotus/weblogic14.1.2-compose
+    libs_dir: /var/lotus/libs
+    logs_dir: "{{ compose_dir }}/logs"
+    registry_url: 192.168.227.138:8089
+    image_name: weblogic-custom
+    image_tag: v8
+    host_ip: "{{ ansible_default_ipv4.address }}"
+    insecure_registries: ["192.168.227.138:8089", "192.168.227.138:8082"]
+    legacy_units: [lotus-weblogic.service, weblogic.service]
+    legacy_files:
+      - /etc/init.d/weblogic_service.sh
+      - /etc/systemd/system/lotus-weblogic.service
+      - /etc/systemd/system/weblogic.service
+
+  tasks:
+    # ================= configure_docker =================
+    - name: Write /etc/docker/daemon.json
+      ansible.builtin.shell: |
+        sudo mkdir -p /etc/docker
+        sudo tee /etc/docker/daemon.json >/dev/null <<'EOF'
+        {
+          "insecure-registries": {{ insecure_registries | to_nice_json }}
+        }
+        EOF
+        sudo chmod 0644 /etc/docker/daemon.json
+      tags: configure_docker
+
+    - name: Backup docker.service.d drop-ins
+      ansible.builtin.shell: |
+        [ -d /etc/systemd/system/docker.service.d ] && \
+        sudo find /etc/systemd/system/docker.service.d/ -type f -iname "*.conf" \
+          -exec sh -c 'sudo mv "$1" "$1.bak"' _ {} \;
+        exit 0
+      tags: configure_docker
+
+    - name: Enable and restart docker
+      ansible.builtin.shell: |
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now docker.socket docker
+        sudo systemctl restart docker.socket docker
+      changed_when: true
+      tags: configure_docker
+
+    # ================= weblogic-docker =================
+    - name: Stop and disable all legacy WebLogic services
+      ansible.builtin.shell: |
+        sudo systemctl disable --now lotus-weblogic.service weblogic.service 2>/dev/null || true
+        sudo /etc/init.d/weblogic_service.sh stop 2>/dev/null || true
+      changed_when: false
+      tags: weblogic-docker
+
+    - name: Backup legacy service files
+      ansible.builtin.shell: |
+        if [ -e "{{ item }}" ] && [ ! -e "{{ item }}.bak" ]; then
+          sudo mv "{{ item }}" "{{ item }}.bak"
+        fi
+      loop: "{{ legacy_files }}"
+      changed_when: false
+      tags: weblogic-docker
+
+    - name: daemon-reload after unit backups
+      ansible.builtin.command: sudo systemctl daemon-reload
+      changed_when: false
+      tags: weblogic-docker
+
+    - name: Create directories
+      ansible.builtin.command: "sudo mkdir -p {{ item }}"
+      loop:
+        - "{{ compose_dir }}"
+        - "{{ libs_dir }}"
+        - "{{ logs_dir }}"
+      changed_when: false
+      tags: weblogic-docker
+
+    - name: chmod 0777 on compose directory
+      ansible.builtin.command: "sudo chmod 0777 {{ compose_dir }}"
+      changed_when: false
+      tags: weblogic-docker
+
+    - name: Fix permissions on log directory for container writes
+      ansible.builtin.shell: |
+        sudo chown -R 1000:1000 {{ logs_dir }}
+        sudo chmod -R 0777 {{ logs_dir }}
+      changed_when: false
+      tags: weblogic-docker
+
+    # --- ship docker-compose.yml to target /tmp, then install with sudo tee ---
+    - name: Render docker-compose.yml to /tmp on target
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "/tmp/{{ inventory_hostname }}-docker-compose.yml"
+        mode: '0644'
+      tags: weblogic-docker
+
+    - name: Install docker-compose.yml with sudo
+      ansible.builtin.shell: |
+        sudo tee {{ compose_dir }}/docker-compose.yml >/dev/null < /tmp/{{ inventory_hostname }}-docker-compose.yml
+        sudo chmod 0644 {{ compose_dir }}/docker-compose.yml
+        rm -f /tmp/{{ inventory_hostname }}-docker-compose.yml
+      changed_when: true
+      tags: weblogic-docker
+
+    - name: Pull image
+      ansible.builtin.command: "sudo docker pull {{ registry_url }}/{{ image_name }}:{{ image_tag }}"
+      register: pull
+      changed_when: "'Pull complete' in pull.stdout or 'Downloaded newer' in pull.stdout"
+      tags: 
+        - weblogic-docker
+        - pull
+
+    - name: Compose down/up
+      ansible.builtin.shell: |
+        cd {{ compose_dir }}
+        sudo docker compose down || true
+        sudo docker compose up -d
+      changed_when: true
+      tags:
+        - weblogic-docker
+        - restart
+        - pull
+
+    - name: Wait for WebLogic RUNNING in logs (20s)
+      ansible.builtin.shell: |
+        timeout 20 sh -c 'sudo docker compose logs -f --no-color 2>&1' \
+          | grep -m1 "Server state changed to RUNNING"
+      args:
+        chdir: "{{ compose_dir }}"
+      register: ps
+      changed_when: false
+      failed_when: ps.rc != 0
+      tags:
+        - weblogic-docker
+        - restart
+        - pull
+
+    - name: copy weblogic resete scripts
+      copy:
+        src: /root/ansible/OtherPlayBooks/weblogic-deploy/files/lotus_weblogic-docker.sh
+        dest: /etc/init.d/
+        mode: '0755'
+
