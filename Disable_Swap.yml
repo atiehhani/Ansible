@@ -1,0 +1,90 @@
+---
+- name: Disable swap permanently
+  hosts: all
+  become: true
+  gather_facts: false
+
+  tasks:
+    #---------------------
+    # 0. timestamp
+    # ----------------------
+    - name: Get timestamp
+      command: date +%Y%m%d_%H%M
+      register: backup_timestamp
+      changed_when: false
+
+    # ---------------------------------------------------------
+    # 1. Check current swap
+    # ---------------------------------------------------------
+    - name: Check current swap status
+      command: swapon --show --noheadings
+      register: swap_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show current swap status
+      debug:
+        msg: >-
+          {{ 'Swap is ACTIVE'
+             if swap_status.stdout | trim | length > 0
+             else 'Swap is already OFF' }}
+
+    # ---------------------------------------------------------
+    # 2. Check fstab for swap
+    # ---------------------------------------------------------
+    - name: Check whether /etc/fstab contains swap entries
+      shell: |
+        grep -E '^[[:space:]]*[^#][^[:space:]]*[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab
+      register: fstab_swap_entries
+      changed_when: false
+      failed_when: false
+
+    # ---------------------------------------------------------
+    # 3. Backup fstab
+    # ---------------------------------------------------------
+    - name: Backup /etc/fstab
+      copy:
+        src: /etc/fstab
+        dest: "/etc/fstab.bak.{{ backup_timestamp.stdout }}"
+        remote_src: true
+        mode: preserve
+      when: fstab_swap_entries.stdout | trim | length > 0
+
+    # ---------------------------------------------------------
+    # 4. Disable currently active swap
+    # ---------------------------------------------------------
+    - name: Disable active swap
+      command: swapoff -a
+      when: swap_status.stdout | trim | length > 0
+
+    # ---------------------------------------------------------
+    # 5. Permanently disable swap in fstab
+    # ---------------------------------------------------------
+    - name: Comment out swap entries in /etc/fstab
+      replace:
+        path: /etc/fstab
+        regexp: '^(\s*[^#\s]+\s+\S+\s+swap\s+.*)$'
+        replace: '# \1'
+        backup: false
+      when: fstab_swap_entries.stdout | trim | length > 0
+
+    # ---------------------------------------------------------
+    # 6. Verify swap
+    # ---------------------------------------------------------
+    - name: Verify swap is disabled
+      command: swapon --show --noheadings
+      register: swap_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Final swap status
+      debug:
+        msg: >-
+          {{ 'Swap is STILL ACTIVE - please investigate!'
+             if swap_verify.stdout | trim | length > 0
+             else 'Swap is OFF and disabled in /etc/fstab.' }}
+
+    - name: Fail if swap is still active
+      fail:
+        msg: "Swap is still active after swapoff -a!"
+      when: swap_verify.stdout | trim | length > 0
