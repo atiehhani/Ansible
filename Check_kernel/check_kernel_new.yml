@@ -1,0 +1,69 @@
+---
+- name: Check and Report Kernel Vulnerability Status
+  hosts: all
+  gather_facts: no
+  ignore_unreachable: yes
+  vars:
+    ansible_ssh_timeout: 4
+    ansible_ssh_extra_args: >-
+      -o ConnectTimeout=4
+      -o ConnectionAttempts=1
+      -o NumberOfPasswordPrompts=0
+      -o StrictHostKeyChecking=no
+      -o UserKnownHostsFile=/dev/null
+      -o BatchMode=yes
+    threshold_rocky: "5.14.0-687.64.1"
+    threshold_ubuntu: "6.8.0-149.149"
+    report_path: "/root/ansible/OtherPlayBooks/check_kernel/kernel_report.txt"
+
+  tasks:
+    - name: Ensure report directory exists on localhost
+      delegate_to: localhost
+      file:
+        path: "/root/ansible/OtherPlayBooks/check_kernel"
+        state: directory
+        mode: '0755'
+      run_once: true
+
+    - name: Probe host (kernel + distro) with a single cheap command
+      raw: |
+        echo "KERNEL=$(uname -r)"
+        echo "DISTRO=$(grep '^ID=' /etc/os-release | cut -d= -f2 | tr -d '\"')"
+      register: probe
+      ignore_errors: yes
+      ignore_unreachable: yes
+      changed_when: false
+
+    - name: Log unreachable / auth-failed hosts
+      delegate_to: localhost
+      lineinfile:
+        path: "{{ report_path }}"
+        create: yes
+        line: "Host: {{ inventory_hostname }} | Status: UNREACHABLE / AUTH_FAILED"
+      when: probe is failed or probe is unreachable
+
+    - name: Log reachable hosts with kernel status
+      delegate_to: localhost
+      lineinfile:
+        path: "{{ report_path }}"
+        create: yes
+        line: >-
+          Host: {{ inventory_hostname }} |
+          Distro: {{ (probe.stdout_lines | select('match', '^DISTRO=') | first).split('=', 1)[1] | default('unknown') }} |
+          Current: {{ (probe.stdout_lines | select('match', '^KERNEL=') | first).split('=', 1)[1] | default('unknown') }} |
+          Status: >-
+          {{
+            'UPGRADE NEEDED'
+            if (
+              (probe.stdout_lines | select('match', '^KERNEL=') | first).split('=',1)[1]
+              is version(
+                (threshold_rocky
+                 if (probe.stdout_lines | select('match', '^DISTRO=') | first).split('=',1)[1]
+                    in ['rocky', 'rhel', 'almalinux', 'centos', 'ol']
+                 else threshold_ubuntu),
+                '<'
+              )
+            )
+            else 'COMPLIANT (Safe)'
+          }}
+      when: probe is success
