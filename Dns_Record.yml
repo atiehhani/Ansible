@@ -1,0 +1,31 @@
+---
+- name: Collect hostname and IP from all hosts
+  hosts: all
+  gather_facts: yes
+
+  tasks:
+
+    - name: Add each host's info to a global list
+      set_fact:
+        host_info: "{{ host_info | default([]) + [ {
+            'hostname': ansible_hostname,
+            'ip': ansible_default_ipv4.address
+          } ] }}"
+      delegate_to: localhost
+      run_once: false
+
+    - name: Write CSV header
+      copy:
+        dest: ./host_ip_list.csv
+        content: "hostname,ip\n"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Append lines to CSV
+      lineinfile:
+        path: ./host_ip_list.csv
+        line: "{{ item.hostname }},{{ item.ip }}"
+        insertafter: EOF
+      loop: "{{ host_info }}"
+      delegate_to: localhost
+
